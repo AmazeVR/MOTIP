@@ -27,6 +27,8 @@ class RuntimeTracker:
             area_thresh: int = 0,
             only_detr: bool = False,
             dtype: torch.dtype = torch.float32,
+            # Force-assignment: when set, lock IDs after this many are initialized
+            fixed_ids: int = 0,
     ):
         self.model = model
         self.model.eval()
@@ -49,6 +51,8 @@ class RuntimeTracker:
         self.area_thresh = area_thresh
         self.only_detr = only_detr
         self.num_id_vocabulary = get_model(model).num_id_vocabulary
+        self.fixed_ids = fixed_ids
+        self._ids_locked = False
 
         # Check for the legality of settings:
         assert self.assignment_protocol in ["hungarian", "id-max", "object-max", "object-priority", "id-priority"], \
@@ -92,49 +96,81 @@ class RuntimeTracker:
     def update(self, image):
         detr_out = self.model(frames=image, part="detr")
         scores, categories, boxes, output_embeds = self._get_activate_detections(detr_out=detr_out)
-        if self.only_detr:
-            id_pred_labels = self.num_id_vocabulary * torch.ones(boxes.shape[0], dtype=torch.int64, device=boxes.device)
+
+        # Check if we should lock IDs (fixed_ids mode)
+        if self.fixed_ids > 0 and not self._ids_locked and self.next_id >= self.fixed_ids:
+            self._ids_locked = True
+            print(f"[LOCK] IDs locked at {self.fixed_ids} IDs (next_id={self.next_id})", flush=True)
+
+        if self._ids_locked:
+            # Force-assignment mode: no newborns allowed
+            id_labels, scores, categories, boxes, output_embeds = self._force_assignment_update(
+                scores=scores, categories=categories, boxes=boxes, output_embeds=output_embeds,
+            )
         else:
-            id_pred_labels = self._get_id_pred_labels(boxes=boxes, output_embeds=output_embeds)
-        # Filter out illegal newborn detections:
-        keep_idxs = (id_pred_labels != self.num_id_vocabulary) | (scores > self.newborn_thresh)
-        scores = scores[keep_idxs]
-        categories = categories[keep_idxs]
-        boxes = boxes[keep_idxs]
-        output_embeds = output_embeds[keep_idxs]
-        id_pred_labels = id_pred_labels[keep_idxs]
-
-        # A hack implementation, before assign new id labels, update the id_queue to ensure the uniqueness of id labels:
-        n_activate_id_labels = 0
-        n_newborn_targets = 0
-        for _ in range(len(id_pred_labels)):
-            if id_pred_labels[_].item() != self.num_id_vocabulary:
-                n_activate_id_labels += 1
-                self.id_queue.add(id_pred_labels[_].item())
+            # Original assignment logic
+            if self.only_detr:
+                id_pred_labels = self.num_id_vocabulary * torch.ones(boxes.shape[0], dtype=torch.int64, device=boxes.device)
             else:
-                n_newborn_targets += 1
-
-        # Make sure the length of newborn instances is less than the length of remaining IDs:
-        n_remaining_ids = len(self.id_queue) - n_activate_id_labels
-        if n_newborn_targets > n_remaining_ids:
-            keep_idxs = torch.ones(len(id_pred_labels), dtype=torch.bool, device=id_pred_labels.device)
-            newborn_idxs = (id_pred_labels == self.num_id_vocabulary)
-            newborn_keep_idxs = torch.ones(len(newborn_idxs), dtype=torch.bool, device=newborn_idxs.device)
-            newborn_keep_idxs[n_remaining_ids:] = False
-            keep_idxs[newborn_idxs] = newborn_keep_idxs
+                id_pred_labels = self._get_id_pred_labels(boxes=boxes, output_embeds=output_embeds)
+            # Filter out illegal newborn detections:
+            keep_idxs = (id_pred_labels != self.num_id_vocabulary) | (scores > self.newborn_thresh)
             scores = scores[keep_idxs]
             categories = categories[keep_idxs]
             boxes = boxes[keep_idxs]
             output_embeds = output_embeds[keep_idxs]
             id_pred_labels = id_pred_labels[keep_idxs]
-        pass
 
-        # Assign new id labels:
-        id_labels = self._assign_newborn_id_labels(pred_id_labels=id_pred_labels)
+            # A hack implementation, before assign new id labels, update the id_queue to ensure the uniqueness of id labels:
+            n_activate_id_labels = 0
+            n_newborn_targets = 0
+            for _ in range(len(id_pred_labels)):
+                if id_pred_labels[_].item() != self.num_id_vocabulary:
+                    n_activate_id_labels += 1
+                    self.id_queue.add(id_pred_labels[_].item())
+                else:
+                    n_newborn_targets += 1
+
+            # Make sure the length of newborn instances is less than the length of remaining IDs:
+            n_remaining_ids = len(self.id_queue) - n_activate_id_labels
+            if n_newborn_targets > n_remaining_ids:
+                keep_idxs = torch.ones(len(id_pred_labels), dtype=torch.bool, device=id_pred_labels.device)
+                newborn_idxs = (id_pred_labels == self.num_id_vocabulary)
+                newborn_keep_idxs = torch.ones(len(newborn_idxs), dtype=torch.bool, device=newborn_idxs.device)
+                newborn_keep_idxs[n_remaining_ids:] = False
+                keep_idxs[newborn_idxs] = newborn_keep_idxs
+                scores = scores[keep_idxs]
+                categories = categories[keep_idxs]
+                boxes = boxes[keep_idxs]
+                output_embeds = output_embeds[keep_idxs]
+                id_pred_labels = id_pred_labels[keep_idxs]
+            pass
+
+            # Assign new id labels:
+            id_labels = self._assign_newborn_id_labels(pred_id_labels=id_pred_labels)
 
         if len(torch.unique(id_labels)) != len(id_labels):
-            print(id_labels, id_labels.shape)
-            exit(-1)
+            print(f"[WARN] Duplicate id_labels: {id_labels}", flush=True)
+            # Deduplicate: keep only unique, drop duplicates (keep highest score)
+            seen = {}
+            keep_mask = torch.ones(len(id_labels), dtype=torch.bool, device=id_labels.device)
+            for i in range(len(id_labels)):
+                lbl = id_labels[i].item()
+                if lbl in seen:
+                    # Keep the one with higher score
+                    prev_i = seen[lbl]
+                    if scores[i] > scores[prev_i]:
+                        keep_mask[prev_i] = False
+                        seen[lbl] = i
+                    else:
+                        keep_mask[i] = False
+                else:
+                    seen[lbl] = i
+            id_labels = id_labels[keep_mask]
+            scores = scores[keep_mask]
+            categories = categories[keep_mask]
+            boxes = boxes[keep_mask]
+            output_embeds = output_embeds[keep_mask]
 
         # Update the results:
         self.current_track_results = {
@@ -154,13 +190,84 @@ class RuntimeTracker:
         # Update trajectory infos:
         self._update_trajectory_infos(boxes=boxes, output_embeds=output_embeds, id_labels=id_labels)
 
-        # Filter out inactive tracks:
-        self._filter_out_inactive_tracks()
-        pass
+        # Filter out inactive tracks (disabled in locked mode - all trajectories must persist)
+        if not self._ids_locked:
+            self._filter_out_inactive_tracks()
+
+        # Diagnostic logging
+        if not hasattr(self, '_frame_count'):
+            self._frame_count = 0
+        self._frame_count += 1
+        final_ids = sorted(self.current_track_results["id"].tolist()) if len(self.current_track_results["id"]) > 0 else []
+        n_tracked = self.trajectory_id_labels.shape[1] if self.trajectory_id_labels.shape[0] > 0 else 0
+        print(f"[F{self._frame_count}] det={len(scores)} final={final_ids} "
+              f"tracked_trajectories={n_tracked} locked={self._ids_locked}", flush=True)
+
         return
 
     def get_track_results(self):
         return self.current_track_results
+
+    def _force_assignment_update(self, scores, categories, boxes, output_embeds):
+        """Force-assign all detections to existing trajectory IDs. No newborns."""
+        n_det = boxes.shape[0]
+        trajectory_id_labels = self.trajectory_id_labels[0].tolist() if self.trajectory_id_labels.shape[0] > 0 else []
+        n_traj = len(trajectory_id_labels)
+
+        if n_det == 0 or n_traj == 0:
+            # No detections or no trajectories - return empty
+            id_labels = torch.zeros(0, dtype=torch.int64, device=boxes.device)
+            return id_labels, scores, categories, boxes, output_embeds
+
+        # Get id_scores from model (same as _get_id_pred_labels but we need raw scores)
+        current_features = output_embeds[None, ...]
+        current_boxes = boxes[None, ...]
+        current_masks = torch.zeros((1, n_det), dtype=torch.bool, device=distributed_device())
+        current_times = self.trajectory_times.shape[0] * torch.ones(
+            (1, n_det), dtype=torch.int64, device=distributed_device(),
+        )
+        seq_info = {
+            "trajectory_features": self.trajectory_features[None, None, ...],
+            "trajectory_boxes": self.trajectory_boxes[None, None, ...],
+            "trajectory_id_labels": self.trajectory_id_labels[None, None, ...],
+            "trajectory_times": self.trajectory_times[None, None, ...],
+            "trajectory_masks": self.trajectory_masks[None, None, ...],
+            "unknown_features": current_features[None, None, ...],
+            "unknown_boxes": current_boxes[None, None, ...],
+            "unknown_masks": current_masks[None, None, ...],
+            "unknown_times": current_times[None, None, ...],
+        }
+        seq_info = self.model(seq_info=seq_info, part="trajectory_modeling")
+        id_logits, _, _ = self.model(seq_info=seq_info, part="id_decoder")
+        id_logits = id_logits[0, 0, 0]  # (N_det, vocab+1)
+        if not self.use_sigmoid:
+            id_scores = id_logits.softmax(dim=-1)
+        else:
+            id_scores = id_logits.sigmoid()
+
+        # Only keep columns for existing trajectory IDs (exclude newborn column)
+        traj_label_indices = torch.tensor(trajectory_id_labels, dtype=torch.int64, device=id_scores.device)
+        # id_scores_subset: (N_det, N_traj) - scores for each detection vs each trajectory ID
+        id_scores_subset = id_scores[:, traj_label_indices]
+
+        # Hungarian assignment: N_det detections -> N_traj trajectory IDs
+        cost_matrix = 1.0 - id_scores_subset.cpu().numpy()
+        match_rows, match_cols = linear_sum_assignment(cost_matrix)
+
+        # Build id_labels for matched detections
+        id_labels = torch.full((n_det,), -1, dtype=torch.int64, device=boxes.device)
+        for r, c in zip(match_rows, match_cols):
+            id_labels[r] = traj_label_indices[c]
+
+        # Keep only matched detections (those assigned to a trajectory)
+        keep_mask = id_labels >= 0
+        id_labels = id_labels[keep_mask]
+        scores = scores[keep_mask]
+        categories = categories[keep_mask]
+        boxes = boxes[keep_mask]
+        output_embeds = output_embeds[keep_mask]
+
+        return id_labels, scores, categories, boxes, output_embeds
 
     def _get_activate_detections(self, detr_out: dict):
         logits = detr_out["pred_logits"][0]
