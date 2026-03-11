@@ -1,13 +1,14 @@
 # Copyright (c) Ruopeng Gao. All Rights Reserved.
 
 import torch
+import numpy as np
 import einops
 from scipy.optimize import linear_sum_assignment
 
 from structures.instances import Instances
 from structures.ordered_set import OrderedSet
 from utils.misc import distributed_device
-from utils.box_ops import box_cxcywh_to_xywh
+from utils.box_ops import box_cxcywh_to_xywh, box_cxcywh_to_xyxy, box_iou_union
 from models.misc import get_model
 
 
@@ -29,6 +30,9 @@ class RuntimeTracker:
             dtype: torch.dtype = torch.float32,
             # Force-assignment: when set, lock IDs after this many are initialized
             fixed_ids: int = 0,
+            iou_weight: float = 0.3,
+            reid_extractor=None,
+            reid_weight: float = 0.0,
     ):
         self.model = model
         self.model.eval()
@@ -52,6 +56,10 @@ class RuntimeTracker:
         self.only_detr = only_detr
         self.num_id_vocabulary = get_model(model).num_id_vocabulary
         self.fixed_ids = fixed_ids
+        self.iou_weight = iou_weight
+        self.reid_extractor = reid_extractor
+        self.reid_weight = reid_weight
+        self.anchor_gallery = {}  # id_label -> L2-normalized ReID tensor (frozen)
         self._ids_locked = False
 
         # Check for the legality of settings:
@@ -93,7 +101,7 @@ class RuntimeTracker:
         return
 
     @torch.no_grad()
-    def update(self, image):
+    def update(self, image, original_frame=None):
         detr_out = self.model(frames=image, part="detr")
         scores, categories, boxes, output_embeds = self._get_activate_detections(detr_out=detr_out)
 
@@ -104,9 +112,17 @@ class RuntimeTracker:
 
         if self._ids_locked:
             # Force-assignment mode: no newborns allowed
-            id_labels, scores, categories, boxes, output_embeds = self._force_assignment_update(
+            id_labels, scores, categories, boxes, output_embeds, det_reid_feats = self._force_assignment_update(
                 scores=scores, categories=categories, boxes=boxes, output_embeds=output_embeds,
+                original_frame=original_frame,
             )
+            # Build anchor for any locked ID not yet in gallery
+            if (det_reid_feats is not None and len(det_reid_feats) > 0
+                    and self.reid_extractor is not None):
+                for i, lbl in enumerate(id_labels.tolist()):
+                    if lbl not in self.anchor_gallery:
+                        self.anchor_gallery[lbl] = det_reid_feats[i]
+                        print(f"[ANCHOR] Stored post-lock anchor for ID {lbl}", flush=True)
         else:
             # Original assignment logic
             if self.only_detr:
@@ -148,6 +164,18 @@ class RuntimeTracker:
 
             # Assign new id labels:
             id_labels = self._assign_newborn_id_labels(pred_id_labels=id_pred_labels)
+
+            # Build anchor gallery from clean pre-lock detections (now we have id_labels)
+            if self.reid_extractor is not None and original_frame is not None and boxes.shape[0] > 0:
+                img_h, img_w = original_frame.shape[:2]
+                scale = torch.tensor([img_w, img_h, img_w, img_h],
+                                     device=boxes.device, dtype=boxes.dtype)
+                det_xyxy = box_cxcywh_to_xyxy(boxes) * scale
+                pre_lock_reid = self.reid_extractor.extract(original_frame, det_xyxy.cpu().numpy())
+                for i, lbl in enumerate(id_labels.tolist()):
+                    if lbl not in self.anchor_gallery:
+                        self.anchor_gallery[lbl] = pre_lock_reid[i]
+                        print(f"[ANCHOR] Stored pre-lock anchor for ID {lbl}", flush=True)
 
         if len(torch.unique(id_labels)) != len(id_labels):
             print(f"[WARN] Duplicate id_labels: {id_labels}", flush=True)
@@ -208,7 +236,7 @@ class RuntimeTracker:
     def get_track_results(self):
         return self.current_track_results
 
-    def _force_assignment_update(self, scores, categories, boxes, output_embeds):
+    def _force_assignment_update(self, scores, categories, boxes, output_embeds, original_frame=None):
         """Force-assign all detections to existing trajectory IDs. No newborns."""
         n_det = boxes.shape[0]
         trajectory_id_labels = self.trajectory_id_labels[0].tolist() if self.trajectory_id_labels.shape[0] > 0 else []
@@ -217,7 +245,17 @@ class RuntimeTracker:
         if n_det == 0 or n_traj == 0:
             # No detections or no trajectories - return empty
             id_labels = torch.zeros(0, dtype=torch.int64, device=boxes.device)
-            return id_labels, scores, categories, boxes, output_embeds
+            return id_labels, scores, categories, boxes, output_embeds, None
+
+        # Extract ReID features for ALL detections before filtering
+        det_reid_all = None
+        if (self.reid_extractor is not None and self.reid_weight > 0
+                and original_frame is not None):
+            img_h, img_w = original_frame.shape[:2]
+            scale = torch.tensor([img_w, img_h, img_w, img_h],
+                                 device=boxes.device, dtype=boxes.dtype)
+            det_xyxy = box_cxcywh_to_xyxy(boxes) * scale
+            det_reid_all = self.reid_extractor.extract(original_frame, det_xyxy.cpu().numpy())
 
         # Get id_scores from model (same as _get_id_pred_labels but we need raw scores)
         current_features = output_embeds[None, ...]
@@ -251,7 +289,42 @@ class RuntimeTracker:
         id_scores_subset = id_scores[:, traj_label_indices]
 
         # Hungarian assignment: N_det detections -> N_traj trajectory IDs
-        cost_matrix = 1.0 - id_scores_subset.cpu().numpy()
+        id_cost = 1.0 - id_scores_subset.cpu().numpy()
+
+        # IoU motion penalty
+        iou_cost = np.zeros_like(id_cost)
+        if self.iou_weight > 0 and self.trajectory_boxes.shape[0] > 0:
+            det_boxes_xyxy = box_cxcywh_to_xyxy(boxes)  # (N_det, 4)
+            last_traj_boxes = self.trajectory_boxes[-1, :n_traj, :]  # (N_traj, 4)
+            traj_boxes_xyxy = box_cxcywh_to_xyxy(last_traj_boxes)  # (N_traj, 4)
+            iou_matrix, _ = box_iou_union(det_boxes_xyxy, traj_boxes_xyxy)  # (N_det, N_traj)
+            iou_cost = 1.0 - iou_matrix.cpu().numpy()
+
+        # ReID appearance cost (using frozen anchor gallery)
+        reid_cost = np.zeros_like(id_cost)
+        if (det_reid_all is not None and self.reid_weight > 0
+                and len(self.anchor_gallery) > 0):
+            traj_reid = []
+            has_reid = []
+            for lbl in trajectory_id_labels:
+                if lbl in self.anchor_gallery:
+                    traj_reid.append(self.anchor_gallery[lbl])
+                    has_reid.append(True)
+                else:
+                    traj_reid.append(torch.zeros(self.reid_extractor.feat_dim,
+                                                 device=det_reid_all.device))
+                    has_reid.append(False)
+            traj_reid = torch.stack(traj_reid)
+
+            cos_sim = torch.mm(det_reid_all, traj_reid.t())  # (N_det, N_traj)
+            reid_cost = 1.0 - cos_sim.cpu().numpy()
+            # Zero out cost for trajectories without stored embeddings
+            for j, has in enumerate(has_reid):
+                if not has:
+                    reid_cost[:, j] = 0.0
+
+        cost_matrix = id_cost + self.iou_weight * iou_cost + self.reid_weight * reid_cost
+
         match_rows, match_cols = linear_sum_assignment(cost_matrix)
 
         # Build id_labels for matched detections
@@ -267,7 +340,79 @@ class RuntimeTracker:
         boxes = boxes[keep_mask]
         output_embeds = output_embeds[keep_mask]
 
-        return id_labels, scores, categories, boxes, output_embeds
+        # Filter ReID features to match kept detections
+        det_reid_kept = None
+        if det_reid_all is not None:
+            det_reid_kept = det_reid_all[keep_mask]
+
+        # Post-assignment swap verification using frozen anchor gallery
+        id_labels = self._swap_verify(id_labels, boxes, original_frame)
+
+        return id_labels, scores, categories, boxes, output_embeds, det_reid_kept
+
+    def _swap_verify(self, id_labels, boxes, original_frame):
+        """Post-assignment swap verification using frozen anchor gallery."""
+        if (self.reid_extractor is None or original_frame is None
+                or len(self.anchor_gallery) < 2 or len(id_labels) < 2):
+            return id_labels
+
+        # Extract current detection ReID features
+        img_h, img_w = original_frame.shape[:2]
+        scale = torch.tensor([img_w, img_h, img_w, img_h],
+                             device=boxes.device, dtype=boxes.dtype)
+        det_xyxy = box_cxcywh_to_xyxy(boxes) * scale
+        det_feats = self.reid_extractor.extract(original_frame, det_xyxy.cpu().numpy())
+
+        # Build anchor matrix for assigned IDs (same order as id_labels)
+        n = len(id_labels)
+        labels = id_labels.tolist()
+        anchor_feats = []
+        valid = []
+        for lbl in labels:
+            if lbl in self.anchor_gallery:
+                anchor_feats.append(self.anchor_gallery[lbl])
+                valid.append(True)
+            else:
+                anchor_feats.append(torch.zeros(self.reid_extractor.feat_dim,
+                                                device=det_feats.device))
+                valid.append(False)
+        anchor_feats = torch.stack(anchor_feats)
+
+        # Cosine similarity: det_feats (N, D) vs anchor_feats (N, D) -> (N, N)
+        sim_matrix = torch.mm(det_feats, anchor_feats.t())
+
+        # Greedy swap: find best improving swap pair
+        swapped = set()
+        id_labels_list = list(labels)
+        improved = True
+        while improved:
+            improved = False
+            best_gain = 0.05  # margin threshold
+            best_pair = None
+            for a in range(n):
+                if a in swapped or not valid[a]:
+                    continue
+                for b in range(a + 1, n):
+                    if b in swapped or not valid[b]:
+                        continue
+                    # Current assignment: det_a->anchor_a + det_b->anchor_b
+                    cur = sim_matrix[a, a] + sim_matrix[b, b]
+                    # Swapped: det_a->anchor_b + det_b->anchor_a
+                    swp = sim_matrix[a, b] + sim_matrix[b, a]
+                    gain = (swp - cur).item()
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_pair = (a, b)
+            if best_pair:
+                a, b = best_pair
+                id_labels_list[a], id_labels_list[b] = id_labels_list[b], id_labels_list[a]
+                # Update sim_matrix column indices to reflect the label swap
+                sim_matrix[:, [a, b]] = sim_matrix[:, [b, a]]
+                swapped.update([a, b])
+                improved = True
+                print(f"[SWAP] det {a}<->{b}: ID {labels[a]}<->{labels[b]}", flush=True)
+
+        return torch.tensor(id_labels_list, dtype=id_labels.dtype, device=id_labels.device)
 
     def _get_activate_detections(self, detr_out: dict):
         logits = detr_out["pred_logits"][0]

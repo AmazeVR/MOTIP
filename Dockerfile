@@ -16,6 +16,8 @@ RUN pip3 install torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 --index-url 
 
 # Python dependencies
 RUN pip3 install pyyaml tqdm matplotlib scipy pandas accelerate einops opencv-python pillow
+# ReID dependencies (gdown for weight download)
+RUN pip3 install yacs termcolor tabulate gdown
 
 # Build Deformable Attention
 ADD models/ops /workspace/motip/models/ops

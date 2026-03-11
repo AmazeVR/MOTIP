@@ -37,6 +37,12 @@ def parse_args():
     p.add_argument("--max-shorter", type=int, default=800)
     p.add_argument("--fixed-ids", type=int, default=0,
                    help="Lock IDs after this many are initialized (0=disabled)")
+    p.add_argument("--iou-weight", type=float, default=0.3,
+                   help="IoU motion penalty weight for force-assignment cost matrix (0=disabled)")
+    p.add_argument("--reid-model-path", type=str, default="",
+                   help="Path to ReID model weights (empty=disable)")
+    p.add_argument("--reid-weight", type=float, default=0.5,
+                   help="ReID appearance cost weight for force-assignment (0=disabled)")
     return p.parse_args()
 
 
@@ -79,10 +85,18 @@ def main():
     print(f"Config: det={args.det_thresh}, newborn={args.newborn_thresh}, "
           f"id={args.id_thresh}, assignment={args.assignment}, "
           f"miss_tolerance={args.miss_tolerance}, num_ids={args.num_ids}, "
-          f"fixed_ids={args.fixed_ids}")
+          f"fixed_ids={args.fixed_ids}, iou_weight={args.iou_weight}, "
+          f"reid_weight={args.reid_weight}, reid_model={'yes' if args.reid_model_path else 'no'}")
 
     # Build transform
     transform = build_transform(args.max_shorter, args.max_longer)
+
+    # Build ReID extractor (optional)
+    reid_extractor = None
+    if args.reid_weight > 0:
+        from models.reid_extractor import ReIDExtractor
+        reid_extractor = ReIDExtractor(model_path=args.reid_model_path, device="cuda")
+        print(f"ReID extractor loaded (weights: {args.reid_model_path or 'ImageNet pretrained'})")
 
     # Build RuntimeTracker (official code)
     tracker = RuntimeTracker(
@@ -98,6 +112,9 @@ def main():
         only_detr=False,
         dtype=torch.float32,
         fixed_ids=args.fixed_ids,
+        iou_weight=args.iou_weight,
+        reid_extractor=reid_extractor,
+        reid_weight=args.reid_weight,
     )
 
     # MOT results
@@ -122,8 +139,8 @@ def main():
             nested.tensors = nested.tensors.cuda()
             nested.mask = nested.mask.cuda()
 
-            # Track
-            tracker.update(image=nested)
+            # Track (pass original BGR frame for ReID feature extraction)
+            tracker.update(image=nested, original_frame=frame)
             results = tracker.get_track_results()
 
             # Extract results
